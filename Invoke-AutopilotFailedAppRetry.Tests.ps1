@@ -26,13 +26,21 @@ $GuidRx = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-
 $installed = '00000000-0000-4000-8000-000000000001'
 $failed = '00000000-0000-4000-8000-000000000002'
 $other = '00000000-0000-4000-8000-000000000003'
+$pending = '00000000-0000-4000-8000-000000000004'
+$detected = '00000000-0000-4000-8000-000000000005'
+$available = '00000000-0000-4000-8000-000000000006'
+$policies = '[{{"Id":"{0}","Name":"Pending App","Intent":3,"AppApplicabilityStateDueToAssginmentFilters":0}},{{"Id":"{1}","Name":"Preinstalled App","Intent":3,"AppApplicabilityStateDueToAssginmentFilters":0}},{{"Id":"{2}","Name":"Optional App","Intent":1,"AppApplicabilityStateDueToAssginmentFilters":0}}]' -f $pending, $detected, $available
 $records = @(
+    '<![LOG[Get policies = {0}]LOG]!><time="08:30:00.0000000" date="12-4-2026">' -f $policies
+    '<![LOG[Get policies = {0}]LOG]!><time="09:30:00.0000000" date="12-4-2026">' -f $policies
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"DetectionState":2,"EnforcementState":2000}}]LOG]!><time="08:40:00.0000000" date="12-4-2026">' -f $pending
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"DetectionState":1,"EnforcementState":null}}]LOG]!><time="08:41:00.0000000" date="12-4-2026">' -f $detected
     '<![LOG[Get policies = [{{"Id":"{0}","Name":"Reference App"}},{{"Id":"{1}","Name":"Sample Editor"}}]]LOG]!><time="09:00:00.0000000" date="12-4-2026">' -f $installed, $failed
-    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"EnforcementState":1000}}]LOG]!><time="09:02:00.0000000" date="12-4-2026">' -f $installed
-    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"EnforcementState":5000}}]LOG]!><time="09:01:00.0000001" date="12-4-2026">' -f $failed
-    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"EnforcementState":5000}}]LOG]!><time="09:01:00.0000000" date="12-4-2026">' -f $installed
-    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"EnforcementState":1000}}]LOG]!><time="10:02:00.0000000" date="12-4-2026">' -f $installed
-    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"EnforcementState":2009}}]LOG]!><time="09:03:00.0000000" date="12-4-2026">' -f $failed
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"EnforcementState":1000}}]LOG]!><time="09:02:00.0000000" date="12-4-2026">' -f $installed
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"EnforcementState":5000}}]LOG]!><time="09:01:00.0000001" date="12-4-2026">' -f $failed
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"EnforcementState":5000}}]LOG]!><time="09:01:00.0000000" date="12-4-2026">' -f $installed
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"EnforcementState":1000}}]LOG]!><time="10:02:00.0000000" date="12-4-2026">' -f $installed
+    '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":2,"Intent":3,"EnforcementState":2009}}]LOG]!><time="09:03:00.0000000" date="12-4-2026">' -f $failed
     '<![LOG[[Win32App][GRSManager] Found GRS value: 12/02/2026 10:00:00 at key 00000000-0000-0000-0000-000000000000\GRS\aGFzaA==\{0}.]LOG]!><time="09:00:01.0000000" date="12-4-2026">' -f $installed
     '<![LOG[[Win32App][GRSManager] Saved GRS value: 12/03/2026 07:58:30 to path: 00000000-0000-0000-0000-000000000000\GRS\aGFzaA==\{0}]LOG]!><time="09:00:02.0000000" date="12-4-2026">' -f $installed
     '<![LOG[[Win32App][GRSManager] Saved GRS value: 01/01/0001 00:00:00 to path: 00000000-0000-0000-0000-000000000000\GRS\aGFzaA==\{0}]LOG]!><time="09:00:03.0000000" date="12-4-2026">' -f $failed
@@ -53,23 +61,26 @@ try {
     }
 
     $apps = @(Get-ImeAppStatuses -Lines $records)
-    if ($apps.Count -ne 2 -or $apps[0].AppId -ne $installed -or $apps[1].AppId -ne $failed) {
-        throw 'Expected two installation results ordered by install time, without unrelated GUIDs.'
+    if ($apps.Count -ne 3 -or $apps[0].AppId -ne $installed -or $apps[1].AppId -ne $pending -or $apps[2].AppId -ne $failed) {
+        throw "Expected installed, not-yet-installed and failed apps ordered by time, without detected, available or unrelated apps. Got: $($apps.AppId -join ', ')"
     }
 
     $console = @(Write-ImeAppStatuses -Apps $apps 6>&1)
-    if ($console.Count -ne 2 -or $console[0].MessageData.ForegroundColor -ne 'Green' -or
-        $console[1].MessageData.ForegroundColor -ne 'Red') {
-        throw 'Expected a green installation result followed by a red failure.'
+    if ($console.Count -ne 3 -or $console[0].MessageData.ForegroundColor -ne 'Green' -or
+        $console[1].MessageData.ForegroundColor -ne 'DarkGray' -or $console[2].MessageData.ForegroundColor -ne 'Red') {
+        throw 'Expected a green installation, a gray not-yet-installed app and a red failure.'
     }
     # GRS values are UTC; status-report times are device-local. Both are shown in the display time zone.
     $grsShown = [TimeZoneInfo]::ConvertTimeFromUtc([datetime]'2026-12-03T07:58:30', $DisplayTimeZone)
     $failedUtc = [datetime]::SpecifyKind([datetime]'2026-12-04T09:01:00', 'Local').ToUniversalTime()
     $failedShown = [TimeZoneInfo]::ConvertTimeFromUtc($failedUtc, $DisplayTimeZone)
-    $entries = @([System.IO.File]::ReadAllLines($OutLog) -match '\[(FAILED|INSTALLED)\]')
-    if ($entries.Count -ne 2 -or
+    $assignedUtc = [datetime]::SpecifyKind([datetime]'2026-12-04T08:30:00', 'Local').ToUniversalTime()
+    $assignedShown = [TimeZoneInfo]::ConvertTimeFromUtc($assignedUtc, $DisplayTimeZone)
+    $entries = @([System.IO.File]::ReadAllLines($OutLog) -match '\[(FAILED|INSTALLED|PENDING)\]')
+    if ($entries.Count -ne 3 -or
         -not $entries[0].Contains("[INSTALLED] Installed $($grsShown.ToString('yyyy-MM-dd HH:mm:ss')) +09:00 | Reference App") -or
-        -not $entries[1].Contains("[FAILED] Failed $($failedShown.ToString('yyyy-MM-dd HH:mm:ss')) +09:00 (IME status report) | Sample Editor")) {
+        -not $entries[1].Contains("[PENDING] Assigned $($assignedShown.ToString('yyyy-MM-dd HH:mm:ss')) +09:00 (not yet installed) | Pending App") -or
+        -not $entries[2].Contains("[FAILED] Failed $($failedShown.ToString('yyyy-MM-dd HH:mm:ss')) +09:00 (IME status report) | Sample Editor")) {
         throw "Expected install times in the display time zone with its UTC offset. Got:`n$($entries -join "`n")"
     }
     if ($grsShown.ToString('HH:mm:ss') -ne '16:58:30') { throw 'Test setup: Tokyo conversion is wrong.' }
@@ -78,6 +89,10 @@ try {
     if ($selection.Count -ne 2 -or $selection[0].AppId -ne $failed -or
         $selection[1].AppId -ne $other -or $selection[1].Timestamp -or $selection[1].Status -ne 'UNKNOWN') {
         throw 'Expected a requested app without a known result to be reported last without an invented timestamp.'
+    }
+    $requestedPending = @(Get-ImeAppStatuses -Lines $records -AppIds @($pending))
+    if ($requestedPending.Count -ne 1 -or $requestedPending[0].Status -ne 'PENDING' -or $requestedPending[0].Timestamp -ne $assignedUtc) {
+        throw 'Expected a requested app that is assigned but not yet installed to keep its assignment time.'
     }
 
     $names = & {
@@ -120,4 +135,4 @@ finally {
     [System.IO.File]::Delete($OutLog)
 }
 
-Write-Host 'PASS: dry-run logging and chronological, named app results'
+Write-Host 'PASS: dry-run logging and chronological, named app results, including apps not yet installed'

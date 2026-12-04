@@ -15,8 +15,9 @@ Used with permission from Microsoft.
 
 1. Backs up the IME `Win32Apps` registry tree to a `.reg` file when that key exists.
 2. Reports each app's latest recognized IME installation outcome, sorted by install time (oldest first),
-   with its app name and GUID. **Installed** is green and **failed** is red in
-   the console; the plain-text log uses `[INSTALLED]` and `[FAILED]` labels.
+   with its app name and GUID. **Installed** is green, **failed** is red and
+   **not yet installed** is gray in the console; the plain-text log uses
+   `[INSTALLED]`, `[FAILED]` and `[PENDING]` labels.
    Installed apps show the installation time, read from IME's GRS (retry
    schedule) entries, which record the UTC time of an app's last install
    attempt. IME's hourly re-checks don't change it. Failed apps show the time
@@ -38,6 +39,21 @@ Used with permission from Microsoft.
    local time without an offset, so they're only correct if the device's time
    zone hasn't changed since. Because IME logs rotate, that fallback can only
    be as old as the oldest retained log.
+
+   Required apps that are assigned but not yet installed, for example while
+   the ESP is still working through them, are listed in gray with a
+   `[PENDING]` label. They show their assignment time, which is when IME
+   first received the assignment, and are sorted in with the other apps:
+
+   ```text
+   2026-12-04 14:21:34.380 [PENDING] Assigned 2026-12-04 13:58:02 +01:00 (not yet installed) | Company Portal [5f1eaad0-585a-4b00-9ee0-891c81435d92]
+   ```
+
+   An app counts as not yet installed when IME has no install outcome for it
+   and hasn't detected it. Apps that were already present, apps that are only
+   available in Company Portal, and apps excluded by requirements or
+   assignment filters aren't listed. Pending apps aren't selected for retry by
+   default, because IME is still processing them.
 3. Selects only failed apps by default, or the apps supplied with `-AppIds`.
    The retry summary includes each app's name and GUID. It asks for
    confirmation unless `-Force` or `-WhatIf` is used.

@@ -1,6 +1,6 @@
-<#PSScriptInfo
+﻿<#PSScriptInfo
 
-.VERSION 1.0.1
+.VERSION 1.0.2
 
 .GUID 6f3c9a1e-4b2d-4e8a-9c7f-2a5d8e1b3c40
 
@@ -13,6 +13,7 @@
 .TAGS Intune Autopilot ESP OOBE Win32 IME Retry GRS Apps Failed
 
 .RELEASENOTES
+1.0.2 (2026-12-04) Wolfgang Bäck: Lists required apps that are assigned but not yet installed in gray with their assignment time. Saves the script as UTF-8 with BOM so Windows PowerShell 5.1 in OOBE shows non-ASCII characters correctly.
 1.0.1 (2026-12-04) Wolfgang Bäck: Logs the real install time from IME GRS values, sorted by install time. Adds -TimeZone for displayed times. Shows app names in the retry selection. Logs the version only at startup. No WhatIf output for log writes.
 1.0.0 (2026-12-04) Wolfgang Bäck: Initial release. Lists failed Win32 apps with names, clears IME state and GRS entries, restarts IME, triggers MDM sync, optional reboot. Supports -Verbose, -Debug, -WhatIf, -Force.
 
@@ -25,7 +26,7 @@
 Retries failed Intune Win32 app installations during Autopilot OOBE/ESP by clearing the IME failure state and GRS cooldown.
 
 .DESCRIPTION
-Invoke-AutopilotFailedAppRetry reports the latest installation outcome for each Win32 app found in the Intune Management Extension (IME) logs, oldest result first. Installed apps are shown in green and failed apps in red. By default, only failed apps are selected for retry; -AppIds explicitly selects the apps. The script asks for confirmation unless -Force or -WhatIf is specified.
+Invoke-AutopilotFailedAppRetry reports the latest installation outcome for each Win32 app found in the Intune Management Extension (IME) logs, oldest result first. Installed apps are shown in green, failed apps in red, and required apps that are assigned but not yet installed in gray with their assignment time. By default, only failed apps are selected for retry; -AppIds explicitly selects the apps. The script asks for confirmation unless -Force or -WhatIf is specified.
   1. Exports the IME Win32Apps registry tree to a .reg backup before reporting and prompting.
   2. Stops the IME service after confirmation.
   3. Removes the app state and matching GRS (Global Re-evaluation Schedule) entries.
@@ -78,12 +79,13 @@ Resets one specific app with verbose console output.
 .NOTES
 Author:  Wolfgang Bäck
 Company: CARECON GmbH
-Version: 1.0.1
+Version: 1.0.2
 
 Version history:
 Version  Date        Author          Change
 1.0.0    2026-12-04  Wolfgang Bäck   Initial release
 1.0.1    2026-12-04  Wolfgang Bäck   Real install times (GRS), sorted by install time, -TimeZone, app names in retry selection
+1.0.2    2026-12-04  Wolfgang Bäck   Not-yet-installed assigned apps in gray, UTF-8 BOM for Windows PowerShell 5.1
 
 Requires: Windows 10/11, PowerShell 5.1 or later, local administrator rights.
 
@@ -103,7 +105,7 @@ param(
 # -Verbose and -Debug are built-in common parameters of CmdletBinding. Do not declare them again.
 
 $ScriptName    = 'Invoke-AutopilotFailedAppRetry'
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 
 $ErrorActionPreference = 'Stop'
 if ($PSBoundParameters.ContainsKey('Debug'))   { $DebugPreference   = 'Continue' }  # no "Continue? [Y/N]" prompts
@@ -130,7 +132,7 @@ if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
 function Write-Log {
     param(
         [string]$Message,
-        [ValidateSet('INFO', 'WARN', 'ERROR', 'VERBOSE', 'DEBUG', 'INSTALLED', 'FAILED')][string]$Level = 'INFO'
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'VERBOSE', 'DEBUG', 'INSTALLED', 'FAILED', 'PENDING')][string]$Level = 'INFO'
     )
     if ($Level -eq 'DEBUG' -and -not $DebugMode) { return }   # DEBUG lines only with -Debug
     $zone = if ($DisplayTimeZone) { $DisplayTimeZone } else { [TimeZoneInfo]::Local }
@@ -142,6 +144,7 @@ function Write-Log {
         'ERROR'     { Write-Host $line -ForegroundColor Red }
         'FAILED'    { Write-Host $line -ForegroundColor Red }
         'INSTALLED' { Write-Host $line -ForegroundColor Green }
+        'PENDING'   { Write-Host $line -ForegroundColor DarkGray }
         'VERBOSE'   { Write-Verbose $line }
         'DEBUG'     { Write-Debug $line }
         default     { Write-Host $line }
@@ -188,6 +191,8 @@ function Get-ImeAppStatuses {
     $last = @{}
     $outcomes = @{}
     $grs = @{}
+    $assigned = @{}
+    $reported = @{}
     $invalid = 0
     foreach ($line in $Lines) {
         # GRS holds the UTC time of the app's last install attempt; it is not updated by hourly re-checks.
@@ -204,6 +209,7 @@ function Get-ImeAppStatuses {
         if ($line -notmatch '"(?:EnforcementState|ApplicationName|DisplayName|Name)"\s*:' -or
             $line -notmatch $entryPattern) { continue }
 
+        $isPolicy = $line.StartsWith('<![LOG[Get policies')
         $json = $Matches.json
         $timestamp = [datetime]::MinValue
         # IME writes log times in the device's local time without an offset; keep everything in UTC.
@@ -226,6 +232,23 @@ function Get-ImeAppStatuses {
             $name = if ($record.ApplicationName) { $record.ApplicationName } elseif ($record.DisplayName) { $record.DisplayName } else { $record.Name }
             if ($name -is [string] -and $name.Trim() -and (-not $names.ContainsKey($id) -or $timestamp -ge $names[$id].Timestamp)) {
                 $names[$id] = @{ Name = $name.Trim(); Timestamp = $timestamp }
+            }
+
+            # Policy records ("Get policies") carry the assignment intent. Intent 3 is a required install; the
+            # assignment time is when IME first received it, and an assignment filter state other than 0 excludes it.
+            # Status records also contain Intent, so only policy lines may change the assignment.
+            if ($isPolicy) {
+                if ($record.Intent -eq 3 -and -not $record.AppApplicabilityStateDueToAssginmentFilters) {
+                    if (-not $assigned.ContainsKey($id) -or -not $assigned[$id].Required) {
+                        $assigned[$id] = @{ Required = $true; Timestamp = $timestamp }
+                    }
+                } else {
+                    $assigned[$id] = @{ Required = $false; Timestamp = $timestamp }
+                }
+                continue
+            }
+            if (-not $reported.ContainsKey($id) -or $timestamp -ge $reported[$id].Timestamp) {
+                $reported[$id] = $record | Select-Object @{ n = 'Timestamp'; e = { $timestamp } }, DetectionState, ResultantAppState, EnforcementState
             }
 
             # DesiredState 2 is install; the same enforcement codes can also describe an uninstall.
@@ -256,6 +279,16 @@ function Get-ImeAppStatuses {
             $result.TimeSource = 'GRS'
         }
         $last[$id] = $result
+    }
+
+    # Required apps without an outcome are not yet installed, unless IME detected them (already present) or
+    # found them not applicable (enforcement 3000-3999). They are dated by their assignment time.
+    foreach ($id in $assigned.Keys) {
+        if (-not $assigned[$id].Required -or $last.ContainsKey($id)) { continue }
+        $report = $reported[$id]
+        if ($report -and ($report.DetectionState -eq 1 -or $report.ResultantAppState -eq 1 -or
+                ($report.EnforcementState -ge 3000 -and $report.EnforcementState -lt 4000))) { continue }
+        $last[$id] = [pscustomobject]@{ AppId = $id; Name = $null; Timestamp = $assigned[$id].Timestamp; Status = 'PENDING'; TimeSource = 'Assigned' }
     }
 
     $last.Values | Sort-Object Timestamp, AppId | ForEach-Object {
@@ -315,8 +348,8 @@ function Write-ImeAppStatuses {
     foreach ($app in $Apps) {
         $name = if ($app.Name) { $app.Name } else { '(name not found)' }
         if ($app.Timestamp) {
-            $label = if ($app.Status -eq 'INSTALLED') { 'Installed' } else { 'Failed' }
-            $source = if ($app.TimeSource -eq 'StatusReport') { ' (IME status report)' } else { '' }
+            $label = switch ($app.Status) { 'INSTALLED' { 'Installed' } 'PENDING' { 'Assigned' } default { 'Failed' } }
+            $source = switch ($app.TimeSource) { 'StatusReport' { ' (IME status report)' } 'Assigned' { ' (not yet installed)' } default { '' } }
             $shown = [TimeZoneInfo]::ConvertTimeFromUtc($app.Timestamp, $zone)
             $offset = $zone.GetUtcOffset($app.Timestamp)
             $sign = if ($offset -lt [timespan]::Zero) { '-' } else { '+' }
@@ -449,7 +482,7 @@ try {
         foreach ($app in $unnamed) { $app.Name = $registryNames[$app.AppId] }
     }
     if ($apps.Count) {
-        Write-Log 'Win32 app installation outcomes, sorted by install time (oldest first):'
+        Write-Log 'Win32 apps, sorted by install time (not yet installed: assignment time), oldest first:'
         Write-ImeAppStatuses -Apps $apps
     }
     $targets = @(if ($AppIds.Count) { $apps } else { $apps | Where-Object Status -eq 'FAILED' })
