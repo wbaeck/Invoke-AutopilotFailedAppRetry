@@ -54,6 +54,19 @@ Used with permission from Microsoft.
    available in Company Portal, and apps excluded by requirements or
    assignment filters aren't listed. Pending apps aren't selected for retry by
    default, because IME is still processing them.
+
+   If IME's retained logs show an operation that has started but not completed,
+   the report also shows it in cyan, with the app name and start time:
+
+   ```text
+   2026-12-04 14:21:34.380 [ACTIVE] Currently installing since 2026-12-04 14:20:02 +01:00 | Company Portal [5f1eaad0-585a-4b00-9ee0-891c81435d92]
+   ```
+
+   This is a snapshot from IME's download and execution handler events, not a
+   real-time progress indicator. A new log event can arrive just after the
+   script reads the files; log rotation can also remove the matching start or
+   completion event. When there is no active operation in the retained logs,
+   no current-activity line is shown.
 3. Selects only failed apps by default, or the apps supplied with `-AppIds`.
    The retry summary includes each app's name and GUID. It asks for
    confirmation unless `-Force` or `-WhatIf` is used.

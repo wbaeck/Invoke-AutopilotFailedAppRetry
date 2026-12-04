@@ -1,6 +1,6 @@
 ﻿<#PSScriptInfo
 
-.VERSION 1.0.2
+.VERSION 1.0.3
 
 .GUID 6f3c9a1e-4b2d-4e8a-9c7f-2a5d8e1b3c40
 
@@ -13,6 +13,7 @@
 .TAGS Intune Autopilot ESP OOBE Win32 IME Retry GRS Apps Failed
 
 .RELEASENOTES
+1.0.3 (2026-12-04) Wolfgang Bäck: Reports current IME app downloads and installs with app names and start times.
 1.0.2 (2026-12-04) Wolfgang Bäck: Lists required apps that are assigned but not yet installed in gray with their assignment time. Saves the script as UTF-8 with BOM so Windows PowerShell 5.1 in OOBE shows non-ASCII characters correctly.
 1.0.1 (2026-12-04) Wolfgang Bäck: Logs the real install time from IME GRS values, sorted by install time. Adds -TimeZone for displayed times. Shows app names in the retry selection. Logs the version only at startup. No WhatIf output for log writes.
 1.0.0 (2026-12-04) Wolfgang Bäck: Initial release. Lists failed Win32 apps with names, clears IME state and GRS entries, restarts IME, triggers MDM sync, optional reboot. Supports -Verbose, -Debug, -WhatIf, -Force.
@@ -26,7 +27,7 @@
 Retries failed Intune Win32 app installations during Autopilot OOBE/ESP by clearing the IME failure state and GRS cooldown.
 
 .DESCRIPTION
-Invoke-AutopilotFailedAppRetry reports the latest installation outcome for each Win32 app found in the Intune Management Extension (IME) logs, oldest result first. Installed apps are shown in green, failed apps in red, and required apps that are assigned but not yet installed in gray with their assignment time. By default, only failed apps are selected for retry; -AppIds explicitly selects the apps. The script asks for confirmation unless -Force or -WhatIf is specified.
+Invoke-AutopilotFailedAppRetry reports the latest installation outcome for each Win32 app found in the Intune Management Extension (IME) logs, oldest result first. Installed apps are shown in green, failed apps in red, and required apps that are assigned but not yet installed in gray with their assignment time. It also reports downloads and installs that are still in progress. By default, only failed apps are selected for retry; -AppIds explicitly selects the apps. The script asks for confirmation unless -Force or -WhatIf is specified.
   1. Exports the IME Win32Apps registry tree to a .reg backup before reporting and prompting.
   2. Stops the IME service after confirmation.
   3. Removes the app state and matching GRS (Global Re-evaluation Schedule) entries.
@@ -79,13 +80,14 @@ Resets one specific app with verbose console output.
 .NOTES
 Author:  Wolfgang Bäck
 Company: CARECON GmbH
-Version: 1.0.2
+Version: 1.0.3
 
 Version history:
 Version  Date        Author          Change
 1.0.0    2026-12-04  Wolfgang Bäck   Initial release
 1.0.1    2026-12-04  Wolfgang Bäck   Real install times (GRS), sorted by install time, -TimeZone, app names in retry selection
 1.0.2    2026-12-04  Wolfgang Bäck   Not-yet-installed assigned apps in gray, UTF-8 BOM for Windows PowerShell 5.1
+1.0.3    2026-12-04  Wolfgang Bäck   Current IME download and install activity with app names and start times
 
 Requires: Windows 10/11, PowerShell 5.1 or later, local administrator rights.
 
@@ -105,7 +107,7 @@ param(
 # -Verbose and -Debug are built-in common parameters of CmdletBinding. Do not declare them again.
 
 $ScriptName    = 'Invoke-AutopilotFailedAppRetry'
-$ScriptVersion = '1.0.2'
+$ScriptVersion = '1.0.3'
 
 $ErrorActionPreference = 'Stop'
 if ($PSBoundParameters.ContainsKey('Debug'))   { $DebugPreference   = 'Continue' }  # no "Continue? [Y/N]" prompts
@@ -132,7 +134,7 @@ if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
 function Write-Log {
     param(
         [string]$Message,
-        [ValidateSet('INFO', 'WARN', 'ERROR', 'VERBOSE', 'DEBUG', 'INSTALLED', 'FAILED', 'PENDING')][string]$Level = 'INFO'
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'VERBOSE', 'DEBUG', 'INSTALLED', 'FAILED', 'PENDING', 'ACTIVE')][string]$Level = 'INFO'
     )
     if ($Level -eq 'DEBUG' -and -not $DebugMode) { return }   # DEBUG lines only with -Debug
     $zone = if ($DisplayTimeZone) { $DisplayTimeZone } else { [TimeZoneInfo]::Local }
@@ -145,6 +147,7 @@ function Write-Log {
         'FAILED'    { Write-Host $line -ForegroundColor Red }
         'INSTALLED' { Write-Host $line -ForegroundColor Green }
         'PENDING'   { Write-Host $line -ForegroundColor DarkGray }
+        'ACTIVE'    { Write-Host $line -ForegroundColor Cyan }
         'VERBOSE'   { Write-Verbose $line }
         'DEBUG'     { Write-Debug $line }
         default     { Write-Host $line }
@@ -361,6 +364,93 @@ function Write-ImeAppStatuses {
     }
 }
 
+function Get-ImeAppActivities {
+    param([string[]]$Lines, [object[]]$Apps, [string[]]$AppIds)
+
+    $knownApps = @{}
+    foreach ($app in $Apps) { $knownApps[$app.AppId] = $app.Name }
+    $events = [Collections.Generic.List[object]]::new()
+    $activityPattern = '\[(?<handler>Download|Execution)ActionHandler\] Handler (?<event>invoked|completed)\b'
+    $timePattern = 'time="(?<time>\d{1,2}:\d{2}:\d{2}(?:\.\d{1,7})?)(?:[+-]\d+)?"\s+date="(?<date>\d{1,2}-\d{1,2}-\d{4})"'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i]
+        if ($line -notmatch $activityPattern) { continue }
+        $handler = $Matches.handler
+        $eventType = $Matches.event
+        if ($line -notmatch $timePattern) { continue }
+        $timestamp = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact("$($Matches.date) $($Matches.time)", 'M-d-yyyy H:mm:ss.FFFFFFF',
+                $culture, [Globalization.DateTimeStyles]::AssumeLocal -bor [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$timestamp)) { continue }
+
+        if ($eventType -eq 'invoked') {
+            if ($handler -eq 'Execution' -and $line -notmatch 'execution type:\s*Install\s+for policy') { continue }
+            if ($line -notmatch "policy with id:\s*(?<id>$GuidRx)") { continue }
+            $id = $Matches.id.ToLowerInvariant()
+            if (($AppIds -and $id -notin $AppIds) -or -not $knownApps.ContainsKey($id)) { continue }
+            $events.Add([pscustomobject]@{
+                Timestamp = $timestamp
+                Index = $i
+                Event = 'Start'
+                AppId = $id
+                Stage = if ($handler -eq 'Download') { 'Downloading' } else { 'Installing' }
+            })
+        } else {
+            $events.Add([pscustomobject]@{
+                Timestamp = $timestamp
+                Index = $i
+                Event = 'Complete'
+                Stage = if ($handler -eq 'Download') { 'Downloading' } else { 'Installing' }
+            })
+        }
+    }
+
+    $active = @{}
+    $started = @{
+        Downloading = [Collections.Generic.List[object]]::new()
+        Installing  = [Collections.Generic.List[object]]::new()
+    }
+    foreach ($event in ($events | Sort-Object Timestamp, Index)) {
+        if ($event.Event -eq 'Start') {
+            $active[$event.AppId] = $event
+            $started[$event.Stage].Add($event)
+            continue
+        }
+        for ($i = 0; $i -lt $started[$event.Stage].Count; $i++) {
+            $candidate = $started[$event.Stage][$i]
+            if ($active.ContainsKey($candidate.AppId) -and [object]::ReferenceEquals($active[$candidate.AppId], $candidate)) {
+                $active.Remove($candidate.AppId)
+                $started[$event.Stage].RemoveAt($i)
+                break
+            }
+        }
+    }
+
+    foreach ($event in ($active.Values | Sort-Object Timestamp, AppId)) {
+        [pscustomobject]@{
+            AppId = $event.AppId
+            Name = $knownApps[$event.AppId]
+            Action = $event.Stage
+            Timestamp = $event.Timestamp
+        }
+    }
+}
+
+function Write-ImeAppActivities {
+    param([object[]]$Activities)
+
+    $zone = if ($DisplayTimeZone) { $DisplayTimeZone } else { [TimeZoneInfo]::Local }
+    foreach ($activity in $Activities) {
+        $name = if ($activity.Name) { $activity.Name } else { '(name not found)' }
+        $shown = [TimeZoneInfo]::ConvertTimeFromUtc($activity.Timestamp, $zone)
+        $offset = $zone.GetUtcOffset($activity.Timestamp)
+        $sign = if ($offset -lt [timespan]::Zero) { '-' } else { '+' }
+        $time = '{0:yyyy-MM-dd HH:mm:ss} {1}{2:hh\:mm}' -f $shown, $sign, $offset
+        $action = $activity.Action.ToLowerInvariant()
+        Write-Log ("Currently {0} since {1} | {2} [{3}]" -f $action, $time, $name, $activity.AppId) 'ACTIVE'
+    }
+}
+
 function Get-GrsHashesForApp {
     param([string]$AppId, [string[]]$Lines)
     $hashes = @{}
@@ -484,6 +574,11 @@ try {
     if ($apps.Count) {
         Write-Log 'Win32 apps, sorted by install time (not yet installed: assignment time), oldest first:'
         Write-ImeAppStatuses -Apps $apps
+    }
+    $activities = @(Get-ImeAppActivities -Lines $lines -Apps $apps -AppIds $AppIds)
+    if ($activities.Count) {
+        Write-Log 'Current IME app activity:'
+        Write-ImeAppActivities -Activities $activities
     }
     $targets = @(if ($AppIds.Count) { $apps } else { $apps | Where-Object Status -eq 'FAILED' })
 

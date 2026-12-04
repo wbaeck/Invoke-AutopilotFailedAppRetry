@@ -12,7 +12,7 @@ if ($parseErrors) { throw ($parseErrors -join "`n") }
 $functions = $ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in 'Write-Log', 'Get-ImeAppStatuses', 'Get-RegistryAppNames', 'Write-ImeAppStatuses'
+        $node.Name -in 'Write-Log', 'Get-ImeAppStatuses', 'Get-RegistryAppNames', 'Write-ImeAppStatuses', 'Get-ImeAppActivities', 'Write-ImeAppActivities'
 }, $false)
 foreach ($function in $functions) {
     . ([scriptblock]::Create($function.Extent.Text))
@@ -46,6 +46,10 @@ $records = @(
     '<![LOG[[Win32App][GRSManager] Saved GRS value: 01/01/0001 00:00:00 to path: 00000000-0000-0000-0000-000000000000\GRS\aGFzaA==\{0}]LOG]!><time="09:00:03.0000000" date="12-4-2026">' -f $failed
     '<![LOG[Management request failed for {0}]LOG]!><time="09:03:00.0000000" date="12-4-2026">' -f $other
     '<![LOG[[Win32App] App reporting state. ReportingState: {{"ApplicationId":"{0}","DesiredState":1,"EnforcementState":1000}}]LOG]!><time="09:03:00.0000000" date="12-4-2026">' -f $other
+    '<![LOG[[Win32App][DownloadActionHandler] Handler invoked for policy with id: {0} and version: 1]LOG]!><time="08:42:00.0000000" date="12-4-2026">' -f $pending
+    '<![LOG[[Win32App][DownloadActionHandler] Handler completed with action status: Success.]LOG]!><time="08:43:00.0000000" date="12-4-2026">'
+    '<![LOG[[Win32App][ExecutionActionHandler] Handler invoked with execution type: Install for policy with id: {0} and version: 1.]LOG]!><time="08:44:00.0000000" date="12-4-2026">' -f $pending
+    '<![LOG[[Win32App][DownloadActionHandler] Handler invoked for policy with id: {0} and version: 1]LOG]!><time="08:45:00.0000000" date="12-4-2026">' -f $installed
 )
 try {
     $WhatIfPreference = $true
@@ -84,6 +88,27 @@ try {
         throw "Expected install times in the display time zone with its UTC offset. Got:`n$($entries -join "`n")"
     }
     if ($grsShown.ToString('HH:mm:ss') -ne '16:58:30') { throw 'Test setup: Tokyo conversion is wrong.' }
+
+    $activities = @(Get-ImeAppActivities -Lines $records -Apps $apps)
+    if ($activities.Count -ne 2 -or $activities[0].AppId -ne $pending -or $activities[0].Action -ne 'Installing' -or
+        $activities[1].AppId -ne $installed -or $activities[1].Action -ne 'Downloading') {
+        throw 'Expected current install and download activities, excluding the completed download.'
+    }
+    $activityOutput = @(Write-ImeAppActivities -Activities $activities 6>&1)
+    $installSince = [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind([datetime]'2026-12-04T08:44:00', 'Local').ToUniversalTime(), $DisplayTimeZone)
+    $downloadSince = [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind([datetime]'2026-12-04T08:45:00', 'Local').ToUniversalTime(), $DisplayTimeZone)
+    if ($activityOutput.Count -ne 2 -or $activityOutput[0].MessageData.ForegroundColor -ne 'Cyan' -or
+        -not $activityOutput[0].MessageData.Message.Contains("Currently installing since $($installSince.ToString('yyyy-MM-dd HH:mm:ss')) +09:00 | Pending App") -or
+        -not $activityOutput[1].MessageData.Message.Contains("Currently downloading since $($downloadSince.ToString('yyyy-MM-dd HH:mm:ss')) +09:00 | Reference App")) {
+        throw "Expected named current activity lines in the display time zone. Got:`n$($activityOutput.MessageData -join "`n")"
+    }
+    $completedActivity = @(
+        '<![LOG[[Win32App][ExecutionActionHandler] Handler invoked with execution type: Install for policy with id: {0} and version: 1.]LOG]!><time="08:50:00.0000000" date="12-4-2026">' -f $failed
+        '<![LOG[[Win32App][ExecutionActionHandler] Handler completed with action status: Success.]LOG]!><time="08:51:00.0000000" date="12-4-2026">'
+    )
+    if (@(Get-ImeAppActivities -Lines $completedActivity -Apps @([pscustomobject]@{ AppId = $failed; Name = 'Sample Editor' })).Count) {
+        throw 'A completed installation must not be reported as currently active.'
+    }
 
     $selection = @(Get-ImeAppStatuses -Lines $records -AppIds @($other, $failed))
     if ($selection.Count -ne 2 -or $selection[0].AppId -ne $failed -or
@@ -135,4 +160,4 @@ finally {
     [System.IO.File]::Delete($OutLog)
 }
 
-Write-Host 'PASS: dry-run logging and chronological, named app results, including apps not yet installed'
+Write-Host 'PASS: dry-run logging, app outcomes, pending apps, and active download/install reporting'
