@@ -289,3 +289,7 @@ resolve the original app-installation issue.
 - Do not use this as a general-purpose registry cleanup tool; it targets IME
   app-state and GRS entries.
 - A retry may fail again if the app assignment or installation problem remains.
+
+## Contributors
+
+- [Wolfgang Bäck](https://github.com/wbaeck) — author and maintainer
