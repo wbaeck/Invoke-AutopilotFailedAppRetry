@@ -67,7 +67,42 @@ Used with permission from Microsoft.
    script reads the files; log rotation can also remove the matching start or
    completion event. When there is no active operation in the retained logs,
    no current-activity line is shown.
-3. Selects only failed apps by default, or the apps supplied with `-AppIds`.
+
+   After that, the script prints the **detailed IME state** of each app, one
+   line per app, sorted by its last update. It reads IME's own state from the
+   registry (`ComplianceStateMessage` and `EnforcementStateMessage` under
+   `Win32Apps\<user SID>\<AppId>_<revision>`), or, when that isn't available,
+   from the last report IME sent to Intune and the execution steps in the logs
+   (`Source IME report` / `Source IME log`):
+
+   ```text
+   2026-12-04 14:21:34.390 [INSTALLED] Installed | Monitoring Agent [046f98d8-667e-4463-b776-d69d48a632d3] | Enforcement 1000 Succeeded | Compliance Installed | Applicability Applicable | Desired Install | Context System | Updated 2026-12-04 13:59:55 +01:00 | Source IME report
+   2026-12-04 14:21:34.391 [FAILED] Failed | KeePass [a1b2c3d4-1111-4222-8333-444455556666] | Enforcement 5000 Error | Exit code 1603: Fatal error during installation. | IME result Error, no return code mapping | Error 0x80070643: Fatal error during installation. | Compliance Not installed | Detection NotDetected | Applicability Applicable | Desired Install | Context System | Updated 2026-12-04 14:15:00 +01:00 | Source IME report
+   2026-12-04 14:21:34.392 [RETRY] Retry | Company Portal [7c9e6679-7425-40de-944b-e07fc1f90ae7] | Exit code 1618 (Retry): Another installation is already in progress. Complete that installation before proceeding with this install. | Retry attempt 1 | Updated 2026-12-04 14:16:05 +01:00 | Source IME log
+   ```
+
+   | Label | Color | Meaning |
+   | --- | --- | --- |
+   | `[INSTALLED]` | Green | Enforcement 1xxx (succeeded), or detected/compliant without an enforcement |
+   | `[RETRY]` | Magenta | The installer returned a code mapped to *Retry*, by default **1618** (another installation is in progress). IME retries by itself, by default 3 times, 5 minutes apart |
+   | `[INPROGRESS]` | Cyan | Enforcement 2xxx (download or installation in progress) |
+   | `[NOTAPPLICABLE]` | Gray | Enforcement 3xxx, or requirements/assignment filters not met |
+   | `[FAILED]` | Red | Enforcement 5xxx (error), or IME evaluated the exit code as an error. When the retries are used up, the line says `retries exhausted` |
+   | `[NOTATTEMPTED]` | Gray | Enforcement 6xxx (not attempted, for example waiting for a dependency or reboot) |
+   | `[UNKNOWN]` | Yellow | No state that the script can classify |
+
+   Each line shows only the fields IME recorded: enforcement state and code,
+   installer exit code and its Windows meaning, whether the admin mapped the
+   return code, the error code as HRESULT (`0x80070643` is exit code 1603 in
+   HRESULT form) with its description, error details, retry attempt,
+   compliance, detection, applicability, desired state, install context, last
+   update time and source. Apps in the `[RETRY]` state are listed in a
+   warning and not selected for reset, because IME is still retrying them.
+   Reading the registry requires administrator rights; without them the
+   script warns and uses the logs.
+3. Selects failed apps by default: apps whose latest install outcome in the
+   logs or whose detailed IME state is failed, except apps that IME has since
+   installed, is retrying, or is installing. `-AppIds` selects apps explicitly.
    The retry summary includes each app's name and GUID. It asks for
    confirmation unless `-Force` or `-WhatIf` is used.
 4. Stops IME, removes the matching app state and identified GRS entries, and

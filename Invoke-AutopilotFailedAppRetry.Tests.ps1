@@ -12,7 +12,9 @@ if ($parseErrors) { throw ($parseErrors -join "`n") }
 $functions = $ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in 'Write-Log', 'Get-ImeAppStatuses', 'Get-RegistryAppNames', 'Write-ImeAppStatuses', 'Get-ImeAppActivities', 'Write-ImeAppActivities'
+        $node.Name -in 'Write-Log', 'Get-ImeAppStatuses', 'Get-RegistryAppNames', 'Write-ImeAppStatuses', 'Get-ImeAppActivities', 'Write-ImeAppActivities',
+            'ConvertFrom-ImeLogTime', 'ConvertTo-ImeUtcTime', 'Format-DisplayTime', 'Get-ImeLogAppStates', 'Get-ImeRegistryAppStates',
+            'Get-ImeCodeText', 'Get-ImeAppStateDetails', 'Write-ImeAppStateDetails'
 }, $false)
 foreach ($function in $functions) {
     . ([scriptblock]::Create($function.Extent.Text))
@@ -110,6 +112,94 @@ try {
         throw 'A completed installation must not be reported as currently active.'
     }
 
+    $retrying = '00000000-0000-4000-8000-000000000007'
+    $exhausted = '00000000-0000-4000-8000-000000000008'
+    $registryOnly = '00000000-0000-4000-8000-000000000009'
+    $stateLines = @(
+        '<![LOG[Get policies = [{{"Id":"{0}","Name":"Busy Installer"}},{{"Id":"{1}","Name":"Exhausted App"}},{{"Id":"{2}","Name":"Sample Editor"}}]]LOG]!><time="08:00:00.0000000" date="12-4-2026">' -f $retrying, $exhausted, $failed
+        '<![LOG[[Win32App][ExecutionActionHandler] Handler invoked with execution type: Install for policy with id: {0} and version: 1.]LOG]!><time="08:10:00.0000000" date="12-4-2026">' -f $exhausted
+        '<![LOG[[Win32App] ===Step=== Execute retry 3]LOG]!><time="08:10:01.0000000" date="12-4-2026">'
+        '<![LOG[[Win32App] lpExitCode 1618]LOG]!><time="08:10:05.0000000" date="12-4-2026">'
+        '<![LOG[[Win32App] Admin set mapping for lpExitCode: 1618 of app: {0}]LOG]!><time="08:10:05.1000000" date="12-4-2026">' -f $exhausted
+        '<![LOG[[Win32App] Setting enforcementState as: Error with lpExitCode: 1618]LOG]!><time="08:10:05.2000000" date="12-4-2026">'
+        '<![LOG[[Win32App][ExecutionActionHandler] Handler completed with action status: Failed.]LOG]!><time="08:10:06.0000000" date="12-4-2026">'
+        '<![LOG[[Win32App] Sending results to service. session RequestPayload: [{{"AppId":"{0}","ComplianceStateMessage":{{"Applicability":0,"ComplianceState":2,"DesiredState":2,"InstallContext":2}},"EnforcementStateMessage":{{"EnforcementState":5000,"ErrorCode":-2147023278}},"ResultCreatedTimeUTC":"\/Date(1796371806000)\/","ApplicationName":null}},{{"AppId":"{1}","ComplianceStateMessage":{{"Applicability":0,"ComplianceState":2,"DesiredState":2,"InstallContext":2}},"EnforcementStateMessage":{{"EnforcementState":5000,"ErrorCode":-2147023293}},"ResultCreatedTimeUTC":"\/Date(1796371000000)\/"}}]]LOG]!><time="08:10:07.0000000" date="12-4-2026">' -f $exhausted, $failed
+        '<![LOG[[Win32App][ExecutionActionHandler] Handler invoked with execution type: Install for policy with id: {0} and version: 1.]LOG]!><time="08:20:00.0000000" date="12-4-2026">' -f $retrying
+        '<![LOG[[Win32App] ===Step=== Execute retry 0]LOG]!><time="08:20:01.0000000" date="12-4-2026">'
+        '<![LOG[[Win32App] lpExitCode 1618]LOG]!><time="08:20:05.0000000" date="12-4-2026">'
+        '<![LOG[[Win32App] Set EnforcementStateMessage.ErrorCode -2147023278]LOG]!><time="08:20:05.1000000" date="12-4-2026">'
+        '<![LOG[[Win32App] Admin set mapping for lpExitCode: 1618 of app: {0}]LOG]!><time="08:20:05.2000000" date="12-4-2026">' -f $retrying
+        '<![LOG[[Win32App] ===Step=== Execute retry 1]LOG]!><time="08:25:05.0000000" date="12-4-2026">'
+    )
+    $registryRoot = "HKCU:\Software\IME-Retry-Test-$([guid]::NewGuid())"
+    $savedWhatIf = $WhatIfPreference
+    $WhatIfPreference = $false
+    try {
+        $appKey = New-Item -Path "$registryRoot\Win32Apps\S-1-5-21-1-2-3-1001\$($registryOnly)_2" -Force
+        New-Item -Path "$registryRoot\Win32Apps\S-1-5-21-1-2-3-1001\$($registryOnly)_1" -Force |
+            New-ItemProperty -Name EnforcementStateMessage -Value '{"EnforcementState":1000,"ErrorCode":0}' | Out-Null
+        New-ItemProperty -LiteralPath $appKey.PSPath -Name ComplianceStateMessage -Value '{"Applicability":0,"ComplianceState":2,"DesiredState":2,"InstallContext":1}' | Out-Null
+        New-ItemProperty -LiteralPath $appKey.PSPath -Name EnforcementStateMessage -Value '{"EnforcementState":2000,"ErrorCode":null}' | Out-Null
+        New-Item -Path "$registryRoot\Win32Apps\Reporting\S-1-5-21-1-2-3-1001\$($failed)_1" -Force |
+            New-ItemProperty -Name EnforcementStateMessage -Value '{"EnforcementState":1000}' | Out-Null
+        $registryStates = Get-ImeRegistryAppStates -Path "$registryRoot\Win32Apps"
+    }
+    finally {
+        Remove-Item -LiteralPath $registryRoot -Recurse -Force -ErrorAction SilentlyContinue
+        $WhatIfPreference = $savedWhatIf
+    }
+    if ($registryStates.Count -ne 1 -or $registryStates[$registryOnly].Revision -ne 2 -or
+        $registryStates[$registryOnly].Enforcement.EnforcementState -ne 2000) {
+        throw 'Expected the latest app revision from the registry, ignoring Reporting keys.'
+    }
+
+    $details = @(Get-ImeAppStateDetails -LogStates (Get-ImeLogAppStates -Lines $stateLines) -RegistryStates $registryStates -Names @{ $registryOnly = 'Registry App' })
+    $byId = @{}
+    foreach ($detail in $details) { $byId[$detail.AppId] = $detail }
+    if ($byId[$retrying].Status -ne 'RETRY' -or $byId[$retrying].RetryAttempt -ne 1 -or $byId[$retrying].Name -ne 'Busy Installer' -or
+        $byId[$exhausted].Status -ne 'FAILED' -or $byId[$exhausted].ExitCode -ne 1618 -or
+        $byId[$failed].Status -ne 'FAILED' -or $byId[$failed].Source -ne 'IME report' -or
+        $byId[$registryOnly].Status -ne 'INPROGRESS' -or $byId[$registryOnly].Source -ne 'Registry' -or $byId[$registryOnly].InstallContext -ne 'User') {
+        throw "Expected retry, exhausted retry, reported failure and registry in-progress states. Got: $(($details | ForEach-Object { "$($_.Name)=$($_.Status)/$($_.Source)" }) -join ', ')"
+    }
+    $detailOutput = @(Write-ImeAppStateDetails -Details $details 6>&1)
+    $retryLine = $detailOutput | Where-Object { $_.MessageData.Message -match 'Busy Installer' }
+    $exhaustedLine = $detailOutput | Where-Object { $_.MessageData.Message -match 'Exhausted App' }
+    $failedLine = $detailOutput | Where-Object { $_.MessageData.Message -match 'Sample Editor' }
+    if ($retryLine.MessageData.ForegroundColor -ne 'Magenta' -or
+        -not $retryLine.MessageData.Message.Contains('[RETRY] Retry | Busy Installer') -or
+        -not $retryLine.MessageData.Message.Contains('| Exit code 1618 (Retry): ') -or
+        -not $retryLine.MessageData.Message.Contains('| Retry attempt 1 |') -or
+        -not $exhaustedLine.MessageData.Message.Contains('| IME result Error, retries exhausted |') -or
+        -not $failedLine.MessageData.Message.Contains('| Enforcement 5000 Error | Error 0x80070643') -or
+        -not ($detailOutput | Where-Object { $_.MessageData.Message -match '\[INPROGRESS\] In progress \| Registry App' -and $_.MessageData.ForegroundColor -eq 'Cyan' })) {
+        throw "Unexpected app state detail lines:`n$($detailOutput.MessageData -join "`n")"
+    }
+
+    $selectionStatement = @($ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$targets' -and
+            $node.Right.Extent.Text -match 'detailById'
+    }, $true))[-1]
+    $targetSelection = & {
+        $AppIds = @()
+        $apps = @(
+            [pscustomobject]@{ AppId = $failed; Name = 'Sample Editor'; Status = 'FAILED' }
+            [pscustomobject]@{ AppId = $retrying; Name = 'Busy Installer'; Status = 'FAILED' }
+            [pscustomobject]@{ AppId = $installed; Name = 'Reference App'; Status = 'FAILED' }
+        )
+        $details = @($details) + [pscustomobject]@{ AppId = $installed; Status = 'INSTALLED' }
+        $detailById = @{}
+        foreach ($detail in $details) { $detailById[$detail.AppId] = $detail }
+        $stateNames = @{ $exhausted = 'Exhausted App' }
+        . ([scriptblock]::Create($selectionStatement.Extent.Text))
+        $targets
+    }
+    if (@($targetSelection).Count -ne 2 -or $targetSelection[0].AppId -ne $failed -or
+        $targetSelection[1].AppId -ne $exhausted -or $targetSelection[1].Name -ne 'Exhausted App') {
+        throw "Expected failed apps from logs and IME state, excluding retrying and installed apps. Got: $($targetSelection.AppId -join ', ')"
+    }
+
     $selection = @(Get-ImeAppStatuses -Lines $records -AppIds @($other, $failed))
     if ($selection.Count -ne 2 -or $selection[0].AppId -ne $failed -or
         $selection[1].AppId -ne $other -or $selection[1].Timestamp -or $selection[1].Status -ne 'UNKNOWN') {
@@ -160,4 +250,4 @@ finally {
     [System.IO.File]::Delete($OutLog)
 }
 
-Write-Host 'PASS: dry-run logging, app outcomes, pending apps, and active download/install reporting'
+Write-Host 'PASS: dry-run logging, app outcomes, pending apps, active download/install, detailed IME state, retry and target selection'
